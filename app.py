@@ -210,6 +210,7 @@ class SetShazamerApp(ctk.CTk):
         self.show_id_var = tk.BooleanVar(value=False)
         self.verify_var = tk.BooleanVar(value=True)
         self.retry_var = tk.BooleanVar(value=True)
+        self.recheck_var = tk.BooleanVar(value=True)
         self.skip_dupes_var = tk.BooleanVar(value=True)
         self.playlist_var = tk.StringVar(value=NO_PLAYLISTS)
 
@@ -273,9 +274,12 @@ class SetShazamerApp(ctk.CTk):
         self.verify_box = ctk.CTkCheckBox(options, text="Double-check new tracks",
                                           variable=self.verify_var)
         self.verify_box.pack(side="left", padx=(0, 20))
-        self.retry_box = ctk.CTkCheckBox(options, text="On a miss, retry 30s back / 30s forward",
+        self.retry_box = ctk.CTkCheckBox(options, text="Retry misses 30s either side",
                                          variable=self.retry_var)
         self.retry_box.pack(side="left", padx=(0, 20))
+        self.recheck_box = ctk.CTkCheckBox(options, text="Re-check doubtful tracks at the end",
+                                           variable=self.recheck_var)
+        self.recheck_box.pack(side="left", padx=(0, 20))
         ctk.CTkCheckBox(options, text="Show Unidentified [ID - ID]", variable=self.show_id_var,
                         command=self._rebuild_tree).pack(side="left")
         self._scan_btn_colors = (self.scan_btn.cget("fg_color"), self.scan_btn.cget("hover_color"))
@@ -507,7 +511,8 @@ class SetShazamerApp(ctk.CTk):
 
     def _set_downloading(self, busy: bool) -> None:
         state = "disabled" if busy else "normal"
-        for widget in (self.open_btn, self.url_entry, self.download_btn, self.step_slider, self.verify_box, self.retry_box):
+        for widget in (self.open_btn, self.url_entry, self.download_btn, self.step_slider, self.verify_box,
+                       self.retry_box, self.recheck_box):
             widget.configure(state=state)
         if busy:
             self.scan_btn.configure(state="normal", text="Cancel Download",
@@ -584,12 +589,14 @@ class SetShazamerApp(ctk.CTk):
         self._last_remaining = None
 
         config = ScanConfig(self.filepath, step_seconds=int(round(self.step_var.get())),
-                            verify=self.verify_var.get(), retry_misses=self.retry_var.get())
+                            verify=self.verify_var.get(), retry_misses=self.retry_var.get(),
+                            recheck=self.recheck_var.get())
         self.worker = ScanWorker(config, self.scan_events)
         self.worker.start()
         log.info("Scan started: %s (step %ss)", self.filepath, config.step_seconds)
         self.scan_btn.configure(text="Stop Scan", fg_color=ACCENT_RED, hover_color=ACCENT_RED_HOVER)
-        for widget in (self.open_btn, self.url_entry, self.download_btn, self.step_slider, self.verify_box, self.retry_box):
+        for widget in (self.open_btn, self.url_entry, self.download_btn, self.step_slider, self.verify_box,
+                       self.retry_box, self.recheck_box):
             widget.configure(state="disabled")
 
     def _handle_scan_event(self, event: ScanEvent) -> None:
@@ -602,7 +609,7 @@ class SetShazamerApp(ctk.CTk):
         elif isinstance(event, StatusEvent):
             self._set_status(event.message, warn=True)
         elif isinstance(event, TrackEvent):
-            self._append_entry(event.entry)
+            self._append_entry(event.entry, event.index)
         elif isinstance(event, TrackUpdatedEvent):
             self._update_entry(event.entry)
         elif isinstance(event, TrackRemovedEvent):
@@ -612,7 +619,8 @@ class SetShazamerApp(ctk.CTk):
             self.scan_btn.configure(state="normal", text="Start Scan",
                                     fg_color=self._scan_btn_colors[0],
                                     hover_color=self._scan_btn_colors[1])
-            for widget in (self.open_btn, self.url_entry, self.download_btn, self.step_slider, self.verify_box, self.retry_box):
+            for widget in (self.open_btn, self.url_entry, self.download_btn, self.step_slider, self.verify_box,
+                           self.retry_box, self.recheck_box):
                 widget.configure(state="normal")
             if event.reason == "completed":
                 self.progress.set(1)
@@ -677,9 +685,13 @@ class SetShazamerApp(ctk.CTk):
         else:
             self.checked.add(entry.uid)
 
-    def _append_entry(self, entry: TrackEntry) -> None:
-        self.entries.append(entry)
+    def _append_entry(self, entry: TrackEntry, index: int | None = None) -> None:
         self._auto_check(entry)
+        if index is not None and index < len(self.entries):
+            self.entries.insert(index, entry)
+            self._rebuild_tree()  # Re-stripes the rows.
+            return
+        self.entries.append(entry)
         if self.show_id_var.get() or not entry.unidentified:
             at_bottom = self.tree.yview()[1] >= 0.999
             self._insert_row(entry)

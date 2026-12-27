@@ -3,9 +3,11 @@
 import asyncio
 import io
 import json
+import os
 import shutil
 import struct
 import subprocess
+import sys
 import urllib.error
 
 import pytest
@@ -402,6 +404,106 @@ def test_plain_rate_limit_still_retries(monkeypatch, tmp_path):
         client.search_tracks("glue")
     assert not isinstance(info.value, SpotifyQuotaError)
     assert len(calls) == 4 and sleeps == [3, 3, 3]
+
+
+def test_certificates_load_without_help():
+    # aiohttp builds its SSL context on import, so this needs a fresh interpreter.
+    env = {k: v for k, v in os.environ.items() if k != "SSL_CERT_FILE"}
+    code = ("import scanner; from aiohttp import connector as c; "
+            "print(c._SSL_CONTEXT_VERIFIED.cert_store_stats()['x509_ca'])")
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
+                         cwd=os.path.dirname(scanner.__file__), check=True)
+    assert int(out.stdout) > 50
+
+
+# ---- Re-check, stop rules and versions ------------------------------------- #
+
+
+def test_recheck_confirms_doubtful_track(monkeypatch):
+    plan = {0: ("Bicep", "Glue"), 90: ("Overmono", "So U Kno"), 105: None, 75: ("Overmono", "So U Kno"),
+            15: ("Bicep", "Glue")}
+    asked, entries = _run_plan(monkeypatch, plan, 130.0, verify=False, recheck=True)
+    # +15 for both, then -15 only for the one still unconfirmed.
+    assert asked == [0, 90, 15, 105, 75]
+    assert [(e.title, e.confidence) for e in entries] == [("Glue", "High"), ("So U Kno", "High")]
+
+
+def test_recheck_marks_contradicted_track_low(monkeypatch):
+    plan = {0: ("Bicep", "Glue"), 15: ("Peggy Gou", "Nanana")}
+    _, entries = _run_plan(monkeypatch, plan, 60.0, verify=False, recheck=True)
+    assert [(e.title, e.confidence) for e in entries] == [("Glue", "Low")]
+
+
+def test_recheck_adds_track_heard_twice_in_time_order():
+    builder = TracklistBuilder()
+    builder.add_match(TrackEntry(0, "Bicep", "Glue"))
+    builder.add_match(TrackEntry(270, "Fisher", "Losing It"))
+    assert builder.recheck(TrackEntry(135, "Fraze", "Lejla")) == []
+    (event,) = builder.recheck(TrackEntry(105, "Fraze", "Lejla"))
+    assert event.index == 1 and event.entry.uid not in (0, 1, 2)
+    assert [(e.seconds, e.title) for e in builder.entries] == [
+        (0, "Glue"), (105, "Lejla"), (270, "Losing It")]
+
+
+def test_recheck_restores_dropped_misfire():
+    builder = TracklistBuilder()
+    builder.add_match(TrackEntry(0, "Bicep", "Glue"))
+    b = builder.add_match(TrackEntry(90, "Overmono", "So U Kno"))[0].entry
+    builder.add_match(TrackEntry(180, "Bicep", "Glue"))
+    assert [e.uid for e in builder.doubtful()] == [b.uid]
+    builder.recheck(TrackEntry(105, "Overmono", "So U Kno"))
+    assert [(e.title, e.hits) for e in builder.entries] == [("Glue", 2), ("So U Kno", 2)]
+    assert builder.doubtful() == []
+
+
+def test_recheck_ignores_track_already_confirmed_elsewhere():
+    builder = TracklistBuilder()
+    builder.add_match(TrackEntry(0, "Bicep", "Glue"))
+    assert builder.recheck(TrackEntry(5000, "Bicep", "Glue")) == []
+    assert builder.entries[0].hits == 1
+
+
+def _failing_scan(monkeypatch, error, works=()):
+    calls = []
+
+    async def fake_probe(_path):
+        return 2000.0
+
+    async def fake_extract(_path, start, _length=12):
+        return f"{start:.0f}".encode()
+
+    async def recognize(self, data, *args, **kwargs):
+        calls.append(int(data))
+        if int(data) in works:
+            return _fake_response("Bicep", "Glue")
+        raise error
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(scanner, "probe_duration", fake_probe)
+    monkeypatch.setattr(scanner, "extract_slice", fake_extract)
+    monkeypatch.setattr(scanner.Shazam, "recognize", recognize)
+    monkeypatch.setattr(scanner.asyncio, "sleep", no_sleep)
+    return calls
+
+
+def test_scan_stops_after_two_dropped_lookups_and_keeps_tracks(monkeypatch):
+    calls = _failing_scan(monkeypatch, scanner.BadResponseStatus("answered 500"), works=(0,))
+    events = scanner.queue.Queue()
+    worker = scanner.ScanWorker(scanner.ScanConfig("mix.mp3", verify=False, recheck=True), events)
+    worker.run()
+    last = list(events.queue)[-1]
+    assert calls == [0] + [90] * 4 + [180] * 4
+    assert last.reason == "error" and "in a row" in last.message
+    assert [e.title for e in last.entries] == ["Glue"]
+
+
+def test_access_refused_stops_at_once(monkeypatch):
+    calls = _failing_scan(monkeypatch, scanner.BadResponseStatus("answered 403"))
+    with pytest.raises(scanner.ShazamUnavailable, match="refused access"):
+        asyncio.run(scanner.TracklistScanner(scanner.ScanConfig("mix.mp3"), lambda e: None).run())
+    assert calls == [0]
 
 
 @pytest.mark.parametrize("title, version", [
