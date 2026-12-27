@@ -1,15 +1,27 @@
 """Offline tests: no Shazam or Spotify requests are made."""
 
 import asyncio
+import io
+import json
 import shutil
 import struct
 import subprocess
+import urllib.error
 
 import pytest
 
 import scanner
+import spotify
 from scanner import TrackEntry, TrackKey, TracklistBuilder, parse_track, slice_offsets
-from spotify import SettingsStore, SpotifyClient, SpotifyTrack, _shazam_search_query, match_score
+from spotify import (
+    SettingsStore,
+    SpotifyClient,
+    SpotifyError,
+    SpotifyQuotaError,
+    SpotifyTrack,
+    _shazam_search_query,
+    match_score,
+)
 
 
 @pytest.mark.parametrize(
@@ -357,3 +369,71 @@ def test_track_found_by_retry_is_double_checked_ahead(monkeypatch):
     # The double-check for a track found 30 s back listens past the missed slice (120, not 90).
     assert asked == [0, 30, 90, 60, 120, 180]
     assert [(e.title, e.confidence) for e in entries] == [("Glue", "High"), ("Losing It", "High")]
+
+
+def _spotify_429(monkeypatch, tmp_path, error, headers):
+    """A client whose every request gets this 429. Returns it with its request and sleep logs."""
+    client = SpotifyClient(SettingsStore(tmp_path / "spotify.json"))
+    monkeypatch.setattr(client, "_access_token", lambda force_refresh=False: "token")
+    calls, sleeps = [], []
+
+    def refuse(req, timeout=None):
+        calls.append(req.full_url)
+        body = io.BytesIO(json.dumps({"error": {"status": 429, **error}}).encode())
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", headers, body)
+
+    monkeypatch.setattr(spotify.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(spotify.time, "sleep", sleeps.append)
+    return client, calls, sleeps
+
+
+def test_used_up_quota_stops_at_once(monkeypatch, tmp_path):
+    client, calls, sleeps = _spotify_429(
+        monkeypatch, tmp_path, {"message": "Too many requests", "reason": "QUOTA_EXCEEDED"}, {"Retry-After": "7260"})
+    with pytest.raises(SpotifyQuotaError, match="in 2 h 1 min"):
+        client.find_track(TrackEntry(0, "Bicep", "Glue"))
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_plain_rate_limit_still_retries(monkeypatch, tmp_path):
+    client, calls, sleeps = _spotify_429(
+        monkeypatch, tmp_path, {"message": "Too many requests"}, {"Retry-After": "3"})
+    with pytest.raises(SpotifyError, match="Too many requests") as info:
+        client.search_tracks("glue")
+    assert not isinstance(info.value, SpotifyQuotaError)
+    assert len(calls) == 4 and sleeps == [3, 3, 3]
+
+
+@pytest.mark.parametrize("title, version", [
+    ("Weak (Marco Lys Remix)", ("marco", "lys")),
+    ("The Harp (feat. LaRae Starr) [Beckwith Extended Remix]", ("beckwith",)),
+    ("What Else Is There? - Trentemøller Remix", ("trentemoller",)),
+    ("For The Same Man - Extended Nasty Version", ("nasty",)),
+    ("Lejla - Original Mix", ()), ("Glue", ()), ("Ride (feat. Karen Harding) [Extended Mix]", ()),
+    ("Delilah (pull me out of this)", ()), ("Song (Remix)", ("remix",)),
+    ("Free (You Got To Live)", ()), ("Lose My Breath - #1's Edit", ()), ("Glue (Live at X)", ("live", "at", "x")),
+])
+def test_version_name(title, version):
+    assert spotify.version_name(title) == version
+
+
+def _client_finding(monkeypatch, tmp_path, *tracks):
+    client = SpotifyClient(SettingsStore(tmp_path / "spotify.json"))
+    monkeypatch.setattr(client, "search_tracks", lambda query, limit=10: list(tracks))
+    return client
+
+
+def test_right_remix_beats_closer_title(monkeypatch, tmp_path):
+    client = _client_finding(
+        monkeypatch, tmp_path,
+        SpotifyTrack("plain", "For The Same Man", "B Beat Girls", ""),
+        SpotifyTrack("right", "For The Same Man - Nic Fanciulli Remix", "B Beat Girls, Nic Fanciulli", ""))
+    hit = client.find_track(TrackEntry(0, "B Beat Girls", "For the Same Man (Nic Fanciulli Remix)"))
+    assert hit.uri == "right" and hit.same_version
+    assert client.find_track(TrackEntry(0, "B Beat Girls", "For the Same Man")).uri == "plain"
+
+
+def test_other_version_is_flagged(monkeypatch, tmp_path):
+    client = _client_finding(monkeypatch, tmp_path, SpotifyTrack("plain", "Blow", "Kinky Sound", ""))
+    hit = client.find_track(TrackEntry(0, "Kinky Sound", "Blow (Rafael Cerato Remix)"))
+    assert hit.uri == "plain" and hit.same_version is False

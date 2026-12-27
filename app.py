@@ -1004,7 +1004,7 @@ class SetShazamerApp(ctk.CTk):
         def job() -> dict[str, int]:
             existing = self.spotify.playlist_uris(playlist.id) if skip_dupes else set()
             to_add: list[tuple[TrackEntry, str]] = []
-            counts = {"added": 0, "duplicate": 0, "missing": 0}
+            counts = {"added": 0, "duplicate": 0, "missing": 0, "other": 0}
             for entry in picked:
                 if entry.uid not in matches:
                     self._call_ui(lambda e=entry: self._set_spotify_status(e, "Searching…"))
@@ -1023,7 +1023,10 @@ class SetShazamerApp(ctk.CTk):
             if to_add:
                 self.spotify.add_to_playlist(playlist.id, [uri for _, uri in to_add])
                 for entry, _ in to_add:
-                    self._call_ui(lambda e=entry: self._set_spotify_status(e, "✓ Added"))
+                    same = matches[entry.uid].same_version
+                    counts["other"] += not same
+                    text = "✓ Added" if same else "✓ Other version"
+                    self._call_ui(lambda e=entry, t=text: self._set_spotify_status(e, t))
             counts["added"] = len(to_add)
             return counts
 
@@ -1033,6 +1036,8 @@ class SetShazamerApp(ctk.CTk):
             parts = [f"Added {counts['added']} to “{playlist.name}”"]
             if counts["duplicate"]:
                 parts.append(f"{counts['duplicate']} already there")
+            if counts["other"]:
+                parts.append(f"{counts['other']} in a different version")
             if counts["missing"]:
                 parts.append(f"{counts['missing']} not on Spotify")
             self._set_status("  ·  ".join(parts), warn=bool(counts["missing"]))
