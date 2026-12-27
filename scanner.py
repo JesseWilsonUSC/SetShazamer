@@ -158,7 +158,8 @@ def ensure_tool_path() -> None:
 
 
 def missing_tools() -> list[str]:
-    return [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    # ffprobe is optional: probe_duration can read the same facts from ffmpeg.
+    return [tool for tool in ("ffmpeg",) if shutil.which(tool) is None]
 
 
 def _tool(name: str) -> str:
@@ -609,7 +610,30 @@ async def _run_pipe(cmd: list[str], timeout: float) -> tuple[int, bytes, bytes]:
     return proc.returncode or 0, stdout, stderr
 
 
+async def _probe_with_ffmpeg(filepath: str) -> float:
+    """Duration from ffmpeg's own banner, for installs that ship without ffprobe."""
+    try:
+        # Exits non-zero because there is no output file; the banner is what we want.
+        _, _, stderr = await _run_pipe([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-i", filepath],
+                                       FFPROBE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise MediaError("ffmpeg timed out reading the file.") from exc
+    text = stderr.decode(errors="replace")
+    if "Input #0" not in text:
+        lines = text.strip().splitlines()
+        raise MediaError(f"ffmpeg could not read the file: {lines[-1] if lines else 'unknown error'}")
+    if not re.search(r"^\s*Stream #.*: Audio:", text, re.MULTILINE):
+        raise MediaError("The file has no audio stream.")
+    found = re.search(r"^\s*Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", text, re.MULTILINE)
+    if not found:
+        raise MediaError("Could not determine the media duration.")
+    hours, minutes, seconds = found.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
 async def probe_duration(filepath: str) -> float:
+    if shutil.which("ffprobe") is None:
+        return await _probe_with_ffmpeg(filepath)
     cmd = [
         _tool("ffprobe"), "-v", "error",
         "-show_entries", "format=duration:stream=codec_type,duration",

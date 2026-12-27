@@ -1093,6 +1093,9 @@ class SetShazamerApp(ctk.CTk):
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["--cli"]:  # Same options as scanner.py, from the packaged app.
+        del sys.argv[1]
+        sys.exit(scanner._cli())
     log_path = _setup_logging()
     log.info("Starting %s (log: %s)", APP_NAME, log_path)
     ctk.set_appearance_mode("dark")

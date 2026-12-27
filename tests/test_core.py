@@ -506,6 +506,17 @@ def test_access_refused_stops_at_once(monkeypatch):
     assert calls == [0]
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_duration_without_ffprobe(tmp_path):
+    media = tmp_path / "tone.mp3"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=440:duration=40", str(media)], check=True)
+    assert 39 < asyncio.run(scanner._probe_with_ffmpeg(str(media))) < 41
+    (tmp_path / "junk.mp3").write_text("nope")
+    with pytest.raises(scanner.MediaError):
+        asyncio.run(scanner._probe_with_ffmpeg(str(tmp_path / "junk.mp3")))
+
+
 @pytest.mark.parametrize("title, version", [
     ("Weak (Marco Lys Remix)", ("marco", "lys")),
     ("The Harp (feat. LaRae Starr) [Beckwith Extended Remix]", ("beckwith",)),
